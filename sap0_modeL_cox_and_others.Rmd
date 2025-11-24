@@ -18,7 +18,7 @@ knitr::opts_chunk$set(echo = TRUE)
 # 2) Ajuste un modèle d'équations structurelles (CFA) via lavaan
 # 3) Extrait les scores latents, construit un score CF global et le catégorise
 # 4) Réalise les analyses principales : Cox (mortalité, AIVQ) et régressions logistiques (outcomes subjectifs)
-# 5) Fournit diagnostics et analyses de sensibilité
+# 5) Fournit diagnostics et analyses de sensibilité : pour des besoins d'analyses sup
 
 # -----------------------------
 # Pré-requis : installer les packages si nécessaire
