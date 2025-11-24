@@ -1,0 +1,401 @@
+---
+title: "sap0"
+author: "Emile Sodinyessi"
+date: "2025-11-21"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+
+```{r}
+# Script R complet pour le SAP – Modèle multidimensionnel de Capacité Fonctionnelle (CF)
+# Version commentée ligne-à-ligne
+# Ce script :
+# 1) Simule un jeu de données de taille n = 587 avec 30 indicateurs observés liés à 8 facteurs latents
+# 2) Ajuste un modèle d'équations structurelles (CFA) via lavaan
+# 3) Extrait les scores latents, construit un score CF global et le catégorise
+# 4) Réalise les analyses principales : Cox (mortalité, AIVQ) et régressions logistiques (outcomes subjectifs)
+# 5) Fournit diagnostics et analyses de sensibilité
+
+# -----------------------------
+# Pré-requis : installer les packages si nécessaire
+# -----------------------------
+# Liste des packages utilisés. Le bloc suivant vérifie si chaque package est installé ; sinon il l'installe.
+required_pkgs <- c('lavaan','survival','survminer','mice','dplyr','ggplot2','broom','tableone','psych','MASS')
+for(p in required_pkgs){
+  if(!requireNamespace(p, quietly = TRUE)) install.packages(p)
+}
+
+# Chargement des librairies en mémoire pour utilisation
+library(lavaan)     # pour les modèles d'équations structurelles (CFA/SEM)
+library(survival)   # pour modèles de Cox
+library(survminer)  # pour tracés Kaplan-Meier
+library(mice)       # pour imputation multiple
+library(dplyr)      # manipulation de données
+library(ggplot2)    # visualisations
+library(broom)      # tidy output des modèles
+library(tableone)   # tableau descriptif
+library(psych)      # utilitaires pour psychométrie
+library(MASS)       # mvrnorm pour simuler des multivariées normales
+```
+
+
+```{r}
+# -----------------------------
+# 1. Simulation des données (n = 587)
+# -----------------------------
+set.seed(2025) # Pour rendre la simulation reproductible
+N <- 587       # taille de l'échantillon souhaitée
+
+# Noms des 8 facteurs latents : 5 pour la capacité intrinsèque (CI) et 3 pour l'environnement
+latent_names <- c('vitality','locomotion','cognition','sensory','psych','social','material','housing')
+
+# Construction d'une matrice de covariance pour simuler des facteurs latents corrélés
+# Ici on commence par une matrice identité et on impose des corrélations positives.
+Sigma <- diag(8)
+Sigma[upper.tri(Sigma)] <- 0.3
+Sigma[lower.tri(Sigma)] <- 0.3
+# On renforce la corrélation entre les 5 facteurs CI
+for(i in 1:5) for(j in 1:5) if(i!=j) Sigma[i,j] <- 0.5
+
+# Simulation des facteurs latents à partir d'une loi normale multivariée
+latents <- mvrnorm(N, mu = rep(0,8), Sigma = Sigma)
+colnames(latents) <- latent_names
+latents <- as.data.frame(latents)
+
+# Préparer le data.frame qui contiendra les indicateurs observés
+obs <- data.frame(id = 1:N)
+
+# Fonction utilitaire pour créer n_ind indicateurs pour un latent donné :
+# chaque indicateur = latent + bruit (gaussien)
+create_indicators <- function(latent_vector, n_ind, prefix){
+  # replicate crée n_ind colonnes chacune égale au latent plus bruit
+  res <- replicate(n_ind, latent_vector + rnorm(length(latent_vector), 0, 0.7))
+  colnames(res) <- paste0(prefix, 1:n_ind)
+  as.data.frame(res)
+}
+
+# Génération des indicateurs pour les 5 sous-domaines CI (4 indicateurs chacun = 20 variables)
+obs <- cbind(obs,
+             create_indicators(latents$vitality, 4, 'vital_'),
+             create_indicators(latents$locomotion, 4, 'loco_'),
+             create_indicators(latents$cognition, 4, 'cog_'),
+             create_indicators(latents$sensory, 4, 'sens_'),
+             create_indicators(latents$psych, 4, 'psych_')
+)
+
+# Génération des indicateurs pour les 3 sous-domaines environnement (4,4,2 indicateurs = 10 variables)
+obs <- cbind(obs,
+             create_indicators(latents$social, 4, 'soc_'),
+             create_indicators(latents$material, 4, 'mat_'),
+             create_indicators(latents$housing, 2, 'hous_')
+)
+
+# Vérification : on doit avoir 30 indicateurs au total (20 CI + 10 environnement)
+obs_names <- colnames(obs)
+num_indicators <- length(obs_names) - 1 # enlever la colonne id
+cat('Nombre d\'indicateurs simulés :', num_indicators, '
+')
+```
+
+
+```{r}
+# -----------------------------
+# 2. Variables additionnelles et outcomes
+# -----------------------------
+# Covariables classiques
+age <- round(rnorm(N, mean = 75, sd = 6))
+sex <- rbinom(N,1,0.55) # 1 = homme, 0 = femme
+education <- factor(sample(c('none','primary','secondary','higher'), N, replace=TRUE, prob=c(0.1,0.4,0.35,0.15)),
+                    levels=c('none','primary','secondary','higher'))
+comorbidity_score <- rpois(N, lambda = 1.5) # nombre de comorbidités
+
+# Construire un sous-score d'activité physique (AP) comme combinaison des latents locomotion et vitality
+AP_latent <- 0.6*latents$locomotion + 0.4*latents$vitality + rnorm(N,0,0.3)
+
+# Simuler un temps de suivi aléatoire entre 0.5 et max_followup années
+max_followup <- 8
+followup_time <- runif(N, 0.5, max_followup)
+
+# Simuler la mortalité dépendant d'AP_latent et covariables via un hazard relatif
+# base_hazard est une valeur arbitraire choisie pour avoir un nombre d'événements raisonnable
+base_hazard <- 0.08
+# linpred (effet linéaire) : négatif pour AP_latent (meilleure AP -> moins de risque)
+lp_death <- -0.6*AP_latent + 0.03*(age-75) + 0.25*comorbidity_score + 0.2*(sex==1)
+# convertir linpred en taux (rate) via exponentielle
+rate <- base_hazard*exp(lp_death)
+# simuler temps à l'événement selon une loi exponentielle avec ce taux
+time_event_death <- rexp(N, rate = rate)
+status_death <- as.integer(time_event_death <= followup_time)
+# temps observé = min(temps événement, temps de suivi)
+time_observed_death <- pmin(time_event_death, followup_time)
+
+# Simuler AIVQ : risque lié à locomotion, housing et material (baisse de locomotion -> plus de risque)
+lp_aivq <- -0.5*latents$locomotion -0.3*latents$housing -0.2*latents$material + 0.02*(age-75)
+# ici on utilise un rate inversé pour refléter que plus le latent est faible, plus le risque augmente
+rate_aivq <- 0.05*exp(-lp_aivq)
+time_event_aivq <- rexp(N, rate = rate_aivq)
+status_aivq <- as.integer(time_event_aivq <= followup_time)
+time_observed_aivq <- pmin(time_event_aivq, followup_time)
+
+# Outcomes subjectifs (probabilités via logit). AP_latent protège contre faible satisfaction et mauvaise perception
+prob_low_satisfaction <- plogis(-0.6*AP_latent + 0.02*(age-75) + 0.2*comorbidity_score)
+low_satisfaction <- rbinom(N,1,prob_low_satisfaction)
+prob_poor_health_perception <- plogis(-0.9*AP_latent + 0.03*(age-75) + 0.3*comorbidity_score)
+poor_health <- rbinom(N,1,prob_poor_health_perception)
+
+# Assembler toutes les variables dans un seul data.frame
+df <- cbind(obs, data.frame(age = age, sex = sex, education = education,
+                             comorbidity_score = comorbidity_score,
+                             AP_latent = AP_latent,
+                             followup_time = followup_time,
+                             time_death = time_observed_death,
+                             status_death = status_death,
+                             time_aivq = time_observed_aivq,
+                             status_aivq = status_aivq,
+                             low_satisfaction = low_satisfaction,
+                             poor_health = poor_health))
+
+# Introduire intentionnellement quelques données manquantes pour tester l'imputation (~5%)
+set.seed(123)
+for(v in c('age','comorbidity_score')){
+  missing_idx <- sample(1:N, size = round(0.05*N))
+  df[missing_idx, v] <- NA
+}
+```
+
+
+```{r}
+# -----------------------------
+# 3. Construction du modèle CFA (lavaan)
+# -----------------------------
+# Définition des vecteurs d'indices (noms de colonnes) correspondant aux indicateurs simulés
+vital_inds <- paste0('vital_', 1:4)
+loco_inds  <- paste0('loco_', 1:4)
+cog_inds   <- paste0('cog_', 1:4)
+sens_inds  <- paste0('sens_', 1:4)
+psych_inds <- paste0('psych_',1:4)
+
+soc_inds <- paste0('soc_',1:4)
+mat_inds <- paste0('mat_',1:4)
+hous_inds <- paste0('hous_',1:2)
+
+# Écriture textuelle du modèle lavaan : chaque latent =~ ses indicateurs
+model_cfa <- paste(
+  'vitality =~', paste(vital_inds, collapse = ' + '),
+  '
+locomotion =~', paste(loco_inds, collapse = ' + '),
+  '
+cognition =~', paste(cog_inds, collapse = ' + '),
+  '
+sensory =~', paste(sens_inds, collapse = ' + '),
+  '
+psych =~', paste(psych_inds, collapse = ' + '),
+  '
+social =~', paste(soc_inds, collapse = ' + '),
+  '
+material =~', paste(mat_inds, collapse = ' + '),
+  '
+housing =~', paste(hous_inds, collapse = ' + ')
+)
+
+# Affichage du modèle pour vérification
+cat('--- Modèle CFA lavaan ---
+')
+cat(model_cfa, '
+')
+
+# Ajustement du modèle CFA avec lavaan
+# std.lv = TRUE standardise les variables latentes (variance = 1)
+# missing = 'fiml' utilise l'estimation FIML pour gérer les valeurs manquantes dans les indicateurs
+fit_cfa <- cfa(model_cfa, data = df, std.lv = TRUE, missing = 'fiml')
+# Résumé incluant mesures d'ajustement et coefficients standardisés
+summary(fit_cfa, fit.measures = TRUE, standardized = TRUE)
+
+# Extraire quelques mesures d'ajustement clés (RMSEA, CFI, TLI, SRMR)
+fitMeasures(fit_cfa, c('rmsea','cfi','tli','srmr'))
+```
+
+
+```{r}
+# -----------------------------
+# 4. Extraction des scores latents et construction du score CF global
+# -----------------------------
+# lavPredict calcule les scores factoriels (scores latents) pour chaque individu
+scores_latent <- lavPredict(fit_cfa)
+# donner des noms explicites
+colnames(scores_latent) <- paste0('score_', colnames(scores_latent))
+# joindre au data.frame principal
+df_scores <- cbind(df, as.data.frame(scores_latent))
+
+# Construire un score CF global : moyenne des scores latents standardisés
+latent_cols <- paste0('score_', latent_names)
+# Standardiser chaque score latent (mean=0, sd=1) puis moyenne par individu
+# rowwise + c_across permet de calculer la moyenne sur un ensemble de colonnes pour chaque ligne
+df_scores <- df_scores %>%
+  mutate(across(all_of(latent_cols), ~ scale(.))) %>%
+  rowwise() %>%
+  mutate(CF_score = mean(c_across(all_of(latent_cols)), na.rm = TRUE)) %>%
+  ungroup()
+
+# Catégoriser CF_score en 4 groupes selon quartiles (Faible, Moyen, Eleve, TresEleve)
+# include.lowest = TRUE assure que la valeur minimale est incluse dans la première classe
+# labels reflètent l'ordre croissant (Faible -> Très élevé)
+df_scores <- df_scores %>%
+  mutate(CF_group = cut(CF_score,
+                        breaks = quantile(CF_score, probs = seq(0,1,0.25), na.rm=TRUE),
+                        include.lowest = TRUE,
+                        labels = c('Faible','Moyen','Eleve','TresEleve')))
+
+# Vérification de la répartition par groupe
+cat('Distribution par groupe CF :
+')
+print(table(df_scores$CF_group))
+```
+
+
+```{r}
+# -----------------------------
+# 5. Imputation multiple (si besoin) pour covariables
+# -----------------------------
+# md.pattern permet d'explorer le motif de données manquantes
+md.pattern(df_scores[, c('age','comorbidity_score')])
+# Réaliser une imputation multiple (MICE) sur les variables contenant des manquements
+imp <- mice(df_scores[, c('age','comorbidity_score')], m = 5, printFlag = FALSE)
+# complete(imp, action = 'long') retourne toutes les imputations (non utilisées ici)
+# Pour la simplicité du script d'exemple, on utilisera la première imputation
+# Dans un travail final, il faudrait réaliser les analyses sur chaque jeu imputé et combiner via Rubin
+
+df_scores$age_imp <- complete(imp,1)$age
+df_scores$comorbidity_imp <- complete(imp,1)$comorbidity_score
+```
+
+
+```{r}
+# -----------------------------
+# 6. Analyses principales
+# -----------------------------
+# 6.1 Description des caractéristiques selon CF_group
+vars_descriptives <- c('age_imp','sex','education','comorbidity_imp')
+# CreateTableOne produit un tableau descriptif stratifié par CF_group
+tab1 <- CreateTableOne(vars = vars_descriptives,
+                       strata = 'CF_group', 
+                       data = df_scores, factorVars = c('sex','education'))
+print(tab1)
+
+# 6.2 Cox model – Mortalité
+# Modèle proportionnel des risques (Cox) : temps jusqu'au décès
+cox_death <- coxph(Surv(time_death, status_death) ~ CF_group + age_imp + sex + comorbidity_imp, data = df_scores)
+summary(cox_death)
+
+# Vérification de l'hypothèse de risques proportionnels (test de Schoenfeld)
+cox.zph_res <- cox.zph(cox_death)
+print(cox.zph_res)
+
+# Tracer Kaplan-Meier stratifié par CF_group
+fit_km <- survfit(Surv(time_death, status_death) ~ CF_group, data = df_scores)
+km_plot <- ggsurvplot(fit_km, data = df_scores, pval = TRUE, risk.table = TRUE,
+                      title = 'Survie globale par niveaux de CF', legend.title = 'CF')
+print(km_plot)
+
+# 6.3 Cox model – AIVQ (incapacité pour activités instrumentales)
+cox_aivq <- coxph(Surv(time_aivq, status_aivq) ~ CF_group + age_imp + sex + comorbidity_imp, data = df_scores)
+summary(cox_aivq)
+cox.zph(cox_aivq)
+
+# 6.4 Régressions logistiques – outcomes subjectifs
+# Faible satisfaction de vie (binaire) : modèle logit
+glm_sat <- glm(low_satisfaction ~ CF_group + age_imp + sex + comorbidity_imp, data = df_scores, family = binomial(link = 'logit'))
+summary(glm_sat)
+# Exponentiation des coefficients pour obtenir OR et intervalles de confiance
+exp(cbind(OR = coef(glm_sat), confint(glm_sat)))
+
+# Mauvaise perception de la santé (binaire)
+glm_health <- glm(poor_health ~ CF_group + age_imp + sex + comorbidity_imp, data = df_scores, family = binomial(link = 'logit'))
+summary(glm_health)
+exp(cbind(OR = coef(glm_health), confint(glm_health)))
+```
+
+
+```{r}
+# -----------------------------
+# 7. Analyses complémentaires
+# -----------------------------
+# 7.1 Effet des sous-domaines latents séparément (ex : Cox pour mortalité avec chaque latent)
+results_subdomains <- list()
+for(lat in latent_cols){
+  # Construire dynamiquement la formule : Surv(...) ~ score_latent + covariables
+  form <- as.formula(paste('Surv(time_death, status_death) ~', lat, '+ age_imp + sex + comorbidity_imp'))
+  fit <- coxph(form, data = df_scores)
+  results_subdomains[[lat]] <- broom::tidy(fit, conf.int = TRUE)
+}
+# results_subdomains est une liste de data.frames tidy ; on peut la combiner si nécessaire
+# Exemple : afficher le résultat pour le premier latent
+print(results_subdomains[[1]])
+
+# 7.2 Interactions (exemple CF_group * sex)
+cox_inter <- coxph(Surv(time_death, status_death) ~ CF_group * sex + age_imp + comorbidity_imp, data = df_scores)
+summary(cox_inter)
+```
+
+
+```{r}
+# -----------------------------
+# 8. Diagnostics & Sensibilité
+# -----------------------------
+# 8.1 Influence : dfbeta pour détecter observations influentes sur le modèle de Cox
+dfbeta_death <- residuals(cox_death, type = 'dfbeta')
+# On cherche l'indice de la valeur maximale absolue pour chaque coefficient
+apply(dfbeta_death, 2, function(x) which.max(abs(x)))
+
+# 8.2 Sensibilité : utiliser CF_score en continu au lieu des groupes
+cox_death_cont <- coxph(Surv(time_death, status_death) ~ CF_score + age_imp + sex + comorbidity_imp, data = df_scores)
+summary(cox_death_cont)
+
+# 8.3 Sensibilité : exclusion des événements précoces (première année) pour limiter le biais protopathique
+df_sens <- df_scores %>% filter(time_death > 1)
+cox_death_sens <- coxph(Surv(time_death, status_death) ~ CF_group + age_imp + sex + comorbidity_imp, data = df_sens)
+summary(cox_death_sens)
+```
+
+
+```{r}
+# -----------------------------
+# 9. Sauvegarde des résultats et figures
+# -----------------------------
+# Sauvegarder objets R utiles pour analyses ultérieures
+saveRDS(list(df = df_scores, fit_cfa = fit_cfa, cox_death = cox_death, cox_aivq = cox_aivq,
+             glm_sat = glm_sat, glm_health = glm_health), file = 'results_CF_SAP_AMI.pdf')
+
+# Enregistrer la figure KM (utiliser km_plot$plot car ggsurvplot retourne une liste)
+ggsave('KM_CF_group.png', plot = km_plot$plot, width = 8, height = 6)
+
+# Exporter table tidy des HR du modèle de mortalité
+tidy(cox_death, conf.int = TRUE) %>% write.csv('cox_death_results.csv', row.names = FALSE)
+
+# Message final pour l'utilisateur
+cat('Script terminé. Fichiers produits : results_CF_SAP_AMI.pdf, KM_CF_group.png, cox_death_results.csv
+')
+
+# -----------------------------
+# Remarques finales et bonnes pratiques
+# -----------------------------
+# - Ce script simule des données et illustre un pipeline complet. Pour l'utiliser sur les vraies données :
+#   * remplacer la simulation par l'import du jeu de données réel,
+#   * vérifier les noms de variables et formats,
+#   * traiter les valeurs manquantes de façon appropriée (imputation + analyses multiples combinées via Rubin),
+#   * vérifier les ajustements du modèle CFA et envisager des modifications (corriger erreurs de mesure, covariances résiduelles, etc.),
+#   * pour les résultats finaux, rapporter les intervalles de confiance, valeurs p et mesures de performance (C-index, AUC, calibration).
+# - Pour une publication, documenter chaque choix (seuils, transformations, sélection des covariables) dans un SAP formel.
+# Fin du script commenté.
+```
+
+
+
+```{r}
+
+```
+
